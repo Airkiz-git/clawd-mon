@@ -689,10 +689,11 @@ describe('hooks', () => {
    * session.compact on past clawd-mon, so a compact (auto or /compact) shows only as a compact_boundary row.
    */
   function transcript(on: On, seen: Counters, initial = '{"type":"user","message":{"role":"user","content":"héllo ✓"}}\n') {
-    const PATH = 'C:/t/session.jsonl'
+    const PATH = '/t/session.jsonl'
     const file = { text: initial }
     const bytes = (s: string) => new TextEncoder().encode(s)
-    const isPath = (p: string) => p.replace(/\\/g, '/') === PATH // fs hooks get native separators
+    // fs hooks get the path resolved and with native separators: /t/... on macOS and Linux, C:\t\... on Windows
+    const isPath = (p: string) => p.replace(/\\/g, '/').endsWith(PATH)
     on('session.info', () => ({ value: { transcriptPath: PATH } as never }))
     on('fs.stat', (_$, e) => {
       if (!isPath(e.path)) throw new Error(`unexpected stat ${e.path}`)
