@@ -107,6 +107,25 @@ Every Pokémon, from hatch:
 | Rare | white shine sweeping across the sprite + blue sparkle |
 | Legendary | 5 rainbow glints twinkling round it |
 
+## Shinies
+
+1 in 20 hatches is shiny. Rolled as the egg hatches, so an unhatched egg never tells. Official shiny colours, gold stars round the sprite (desktop), `✨` after the level, `✨ Shiny!` in the hatch toast, `✨ n` in the dex header. Stays shiny through evolution and sync.
+
+## Backgrounds
+
+From Lv 15 the sprite stands in a scene picked by its first type (desktop). Meadow and Sea follow your clock: dusk 05-07 and 17-20, night 20-05.
+
+| Scene | Types |
+|---|---|
+| Meadow | grass, bug, normal, fairy, flying |
+| Sea | water |
+| Volcano | fire |
+| Cave | rock, ground, fighting, steel |
+| Storm | electric |
+| Swamp | poison, ghost |
+| Snow | ice |
+| Cosmos | psychic, dragon |
+
 ## Band tabs
 
 Two tabs at the start of the title row (selected bright, other dim). Actions is the default each session.
@@ -136,8 +155,8 @@ Agent rows with no tool in flight: `Waiting` (idle teammate), `Starting`, else t
 `/clawd-mon [show|hide|hint|dex|status|box|switch <name|#>|release <name|#> confirm|choose <name>|branch <name>|reset-all confirm]`
 
 - `show` / `hide`: band on/off. × on the band = hide.
-- `hint`: open the in-band help (same as the `!hint` button; Cancel closes it).
-- `dex`: the catalog in the band (same Cancel as `!hint`; opening one closes the other). Header `Dex n/151 · ★ n/4`, then a counts line `Starters n/9 · Common n/59 · Uncommon n/55 · Rare n/23` (all non-legendary species by tier), then one row per legendary: silhouette and `???` until earned, lore line, goal, progress or `locked`.
+- `hint`: open the in-band help (same as the `!hint` button). It takes the place of the tab's rows; `▲` / `▼` turn its pages. Click `!hint` again, a tab or Cancel to hide it.
+- `dex`: the catalog in the band (pages and hides like `!hint`, with the `dex` button; opening one closes the other). Header `Dex n/151 · ★ n/4`, then a counts line `Starters n/9 · Common n/59 · Uncommon n/55 · Rare n/23` (all non-legendary species by tier), then one row per legendary: silhouette and `???` until earned, lore line, goal, progress or `locked`.
 - `status`: active entry, evolution gates, days to next evolution (Pokémon only, recent daily pace), box size, egg progress N/15, lifetime totals.
 - `box`: list entries: number, active marker, name or Egg, level.
 - `switch <name|#>`: make an entry active. Free, no confirm.
@@ -173,6 +192,7 @@ Plugin options (`/config`):
 ## Dev
 
 ```bash
+node tools/shiny-palettes.mjs <folder of PokeAPI shiny PNGs>   # writes data/shiny.json (committed)
 node tools/sprite-bounds.mjs   # writes data/sprite-bounds.json (content box per sprite; committed)
 node tools/preview.mjs         # writes preview/review.html (gitignored): band in many states, light + dark
 ```
@@ -184,10 +204,10 @@ Preview uses the real engine, view helpers, data and sprites. Plain Node 22.18+ 
 ```
 hooks/engine.ts      pure rules (tested)
 hooks/view.ts        pure text + SVG helpers (tested)
-tools/               sprite-bounds.mjs, preview.mjs
+tools/               sprite-bounds.mjs, shiny-palettes.mjs, preview.mjs
 hooks/register.tsx   hooks + band
-data/                pokedex.json, growth.json, sprite-bounds.json
-assets/sprites/      <id>.png, egg.png
+data/                pokedex.json, growth.json, sprite-bounds.json, shiny.json
+assets/sprites/      <id>.png, egg.png, 59-shiny.png
 tests/               claude plugin test .
 ```
 

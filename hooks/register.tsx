@@ -42,11 +42,13 @@ import {
   overview,
   progress,
   recommendation,
+  SCENE_LEVEL,
   sanitizeSave,
   ensureTarget,
   type CompactTrigger,
   type Config,
   type Dex,
+  type DexRow,
   type Save,
 } from './engine'
 import {
@@ -60,6 +62,10 @@ import {
   rarityLabel,
   dexRows,
   hintRows,
+  pageSlice,
+  dayPart,
+  recolourPng,
+  wrappedRows,
   milestoneLine,
   contextColor,
   statsLine,
@@ -77,6 +83,7 @@ const usageAtom = atom({ plugin: 'clawd-mon', key: 'usage' } as const, null)
 const hiddenAtom = atom({ plugin: 'clawd-mon', key: 'isHidden' } as const, false)
 const hintAtom = atom({ plugin: 'clawd-mon', key: 'hintOpen' } as const, false)
 const dexAtom = atom({ plugin: 'clawd-mon', key: 'dexOpen' } as const, false)
+const pageAtom = atom({ plugin: 'clawd-mon', key: 'page' } as const, 0)
 const toolsAtom = atom({ plugin: 'clawd-mon', key: 'tools' } as const, {
   available: null,
   mcp: 0,
@@ -157,6 +164,33 @@ async function loadSprite($: EngineInterface, key: number | 'egg'): Promise<stri
   }
   sprites.set(name, base64)
   return base64
+}
+
+let palettesPromise: Promise<Record<string, string>> | null = null
+const shinySprites = new Map<number, string>()
+
+/** The shiny's PNG: its own picture where there is one, else the normal one in the shiny palette. */
+async function loadShiny($: EngineInterface, id: number): Promise<string | null> {
+  const cached = shinySprites.get(id)
+  if (cached !== undefined) return cached
+  const normal = await loadSprite($, id)
+  if (normal === null) return null
+  palettesPromise ??= $.fs
+    .read(`${$.plugin.root}/data/shiny.json`)
+    .then(text => JSON.parse(text) as Record<string, string>)
+    .catch(() => ({}) as Record<string, string>)
+  const palette = (await palettesPromise)[String(id)]
+  let shiny = normal
+  try {
+    shiny =
+      palette !== undefined
+        ? recolourPng(normal, palette)
+        : (await $.fs.read(`${$.plugin.root}/assets/sprites/${id}-shiny.png`, { as: 'bytes' })).base64
+  } catch {
+    // No usable shiny data: the normal colours stand.
+  }
+  shinySprites.set(id, shiny)
+  return shiny
 }
 
 async function prefersReducedMotion($: EngineInterface): Promise<boolean> {
@@ -766,10 +800,12 @@ export const register: Register = (on, options) => {
     if (result.hint) {
       await update($, hintAtom, () => true)
       await update($, dexAtom, () => false)
+      await update($, pageAtom, () => 0)
     }
     if (result.dex) {
       await update($, dexAtom, () => true)
       await update($, hintAtom, () => false)
+      await update($, pageAtom, () => 0)
     }
     if (result.hide) {
       await $.store.set(HIDDEN_KEY, true)
@@ -810,8 +846,10 @@ export const register: Register = (on, options) => {
       cfg,
     )
     const spriteKey = p.kind === 'egg' ? 'egg' : p.id
-    const sprite = await loadSprite($, spriteKey)
-    const bounds = (await loadBounds($))[String(spriteKey)]
+    const isShiny = p.kind === 'mon' && p.shiny
+    const sprite = isShiny ? await loadShiny($, p.id) : await loadSprite($, spriteKey)
+    const allBounds = await loadBounds($)
+    const bounds = (isShiny ? allBounds[`${spriteKey}-shiny`] : undefined) ?? allBounds[String(spriteKey)]
 
     const title = titleOf(p)
     const xp = xpLine(p)
@@ -827,31 +865,67 @@ export const register: Register = (on, options) => {
     const barColor = contextColor(usage?.percent, cfg)
     const hintOpen = await read($, hintAtom)
     const dexOpen = await read($, dexAtom)
-    const openHint = async () => {
-      await update($, hintAtom, () => true)
+    const isPanel = hintOpen || dexOpen
+    const closePanel = async () => {
+      await update($, hintAtom, () => false)
       await update($, dexAtom, () => false)
     }
-    const closeHint = () => update($, hintAtom, () => false)
-    const openDex = async () => {
-      await update($, dexAtom, () => true)
-      await update($, hintAtom, () => false)
+    // A second click on the open one hides it.
+    const toggleHint = async () => {
+      await update($, hintAtom, open => !open)
+      await update($, dexAtom, () => false)
+      await update($, pageAtom, () => 0)
     }
-    const closeDex = () => update($, dexAtom, () => false)
+    const toggleDex = async () => {
+      await update($, dexAtom, open => !open)
+      await update($, hintAtom, () => false)
+      await update($, pageAtom, () => 0)
+    }
     const dexData = dexOpen ? dexView(save, dex, cfg) : null
     const milestone = milestoneLine(overview(save))
     // Actions (default): what is happening now, in at most three rows, so it never outgrows Levels.
     const tab = await read($, tabAtom)
     const isActions = tab === 'actions'
-    const showActions = () => update($, tabAtom, () => 'actions' as const)
-    const showLevels = () => update($, tabAtom, () => 'levels' as const)
+    const showActions = async () => {
+      await closePanel()
+      await update($, tabAtom, () => 'actions' as const)
+    }
+    const showLevels = async () => {
+      await closePanel()
+      await update($, tabAtom, () => 'levels' as const)
+    }
     // `?? []`: a hot reload keeps the state an older module wrote, which had no list.
     const actions = isActions ? actionsRows(await read($, activityAtom), agents.list ?? [], 3, ACTIONS_WIDTH) : []
     const ctxPercent = usage?.percent !== undefined ? `${usage.percent}%` : '—'
 
+    // The help and the dex replace the tab's rows, cut into pages that fit maxRows: the desktop app shows no
+    // more of the band than that, with no scrollbar. Rows kept back: title, pager, advice, one spare on desktop.
+    const isTerminal = e.surface === 'terminal'
+    const panelBudget = Math.max(1, e.props.maxRows - (isTerminal ? 2 : 3) - (advice ? 1 : 0))
+    const panelColumns = Math.max(20, e.props.bodyColumns - (isTerminal ? 10 : 16 + COMPACT_HINT.length))
+    const panelText = dexData ? dexRows(dexData, isTerminal ? 99 : 2) : hintOpen ? hintRows(cfg, 99) : []
+    const dexState = (r: DexRow) => (r.earned ? 'earned' : r.locked ? 'locked' : `${r.progress?.n ?? 0}/${r.progress?.goal ?? 0}`)
+    const dexTitle = (r: DexRow) => `${r.earned ? '★ ' : ''}${r.name}`
+    const dexDetail = (r: DexRow) => `${r.lore} · ${dexState(r)}`
+    const legends = dexData && !isTerminal ? dexData.rows : []
+    const slice = pageSlice(
+      [
+        ...panelText.map(line => wrappedRows(line, panelColumns)),
+        // Beside a 48 px sprite: name and lore, goal, bar.
+        ...legends.map(r => wrappedRows(`${dexTitle(r)} ${dexDetail(r)}`, panelColumns - 9) + wrappedRows(r.goal, panelColumns - 9) + 1),
+      ],
+      panelBudget,
+      await read($, pageAtom),
+    )
+    const turnPage = (by: number) => () => update($, pageAtom, () => Math.max(0, Math.min(slice.pages - 1, slice.page + by)))
+    const shownText = panelText.slice(slice.from, slice.to)
+    const shownLegends = legends.slice(Math.max(0, slice.from - panelText.length), Math.max(0, slice.to - panelText.length))
+    const panelKey = dexOpen ? 'dex' : 'hint'
+
     if (e.surface === 'terminal') {
       const { Box, Text, Button, Image } = $.ui.resolve(e)
       const bar = (f: number) => textBar(f, 20)
-      const band = (
+      return (
         <Box flexDirection="row" gap={2}>
           {sprite ? (
             <Image key="sprite" source={{ png: sprite }} columns={8} rows={4} alt={title} />
@@ -859,15 +933,15 @@ export const register: Register = (on, options) => {
           <Box flexDirection="column" flexGrow={1}>
             <Box flexDirection="row" gap={2}>
               <Box flexGrow={1} flexDirection="row" gap={1}>
-                <Button key="tab-actions" label="Actions" plain dimColor={!isActions} onPress={showActions} />
-                <Button key="tab-levels" label="Levels" plain dimColor={isActions} onPress={showLevels} />
+                <Button key="tab-actions" label="Actions" plain dimColor={!isActions || isPanel} onPress={showActions} />
+                <Button key="tab-levels" label="Levels" plain dimColor={isActions || isPanel} onPress={showLevels} />
                 <Text bold wrap="truncate-end">{title}</Text>
                 {p.kind === 'mon' ? (
                   <Text key="rarity" color={RARITY_COLOR[p.rarity]} bold>{`[${rarityLabel(p.rarity)}]`}</Text>
                 ) : null}
                 {isActions ? <Text key="ctx" color={barColor}>{ctxPercent}</Text> : null}
-                <Button key="hint" label="!hint" plain dimColor onPress={openHint} />
-                <Button key="dex" label="dex" plain dimColor onPress={openDex} />
+                <Button key="hint" label="!hint" plain dimColor={!hintOpen} onPress={toggleHint} />
+                <Button key="dex" label="dex" plain dimColor={!dexOpen} onPress={toggleDex} />
                 {isActions ? null : <Text dimColor wrap="truncate-end">{milestone}</Text>}
               </Box>
               <Text key="compact-hint" color={rec.recommend ? AMBER : undefined} dimColor={!rec.recommend} bold={rec.recommend}>
@@ -875,7 +949,23 @@ export const register: Register = (on, options) => {
               </Text>
               <Button key="hide" label="×" plain dimColor role="dismiss" onPress={hide} />
             </Box>
-            {isActions ? (
+            {isPanel ? (
+              [
+                ...shownText.map((line, i) => (
+                  <Text key={`${panelKey}-${slice.from + i}`} dimColor={!dexOpen || slice.from + i > 0} bold={dexOpen && slice.from + i === 0}>{line}</Text>
+                )),
+                <Box key="pager" flexDirection="row" gap={1}>
+                  {slice.pages > 1
+                    ? [
+                        <Button key="page-up" label="▲" plain dimColor={slice.page === 0} onPress={turnPage(-1)} />,
+                        <Text key="page" dimColor>{`${slice.page + 1}/${slice.pages}`}</Text>,
+                        <Button key="page-down" label="▼" plain dimColor={slice.page === slice.pages - 1} onPress={turnPage(1)} />,
+                      ]
+                    : null}
+                  <Button key={`${panelKey}-cancel`} label="Cancel" plain onPress={closePanel} />
+                </Box>,
+              ]
+            ) : isActions ? (
               actions.map((line, i) => (
                 <Text key={`act-${i}`} dimColor={i > 0} wrap="truncate-end">{line}</Text>
               ))
@@ -890,30 +980,6 @@ export const register: Register = (on, options) => {
           </Box>
         </Box>
       )
-      if (dexData) {
-        const budget = Math.max(1, e.props.maxRows - (advice ? 5 : 4) - 1)
-        return (
-          <Box flexDirection="column">
-            {band}
-            {dexRows(dexData, budget).map((row, i) => (
-              <Text key={`dex-${i}`} dimColor={i > 0} bold={i === 0} wrap="truncate-end">{row}</Text>
-            ))}
-            <Button key="dex-cancel" label="Cancel" onPress={closeDex} />
-          </Box>
-        )
-      }
-      if (!hintOpen) return band
-      // The band takes 4 rows (5 with advice); the rest of maxRows is for help, Cancel always shown.
-      const budget = Math.max(1, e.props.maxRows - (advice ? 5 : 4) - 1)
-      return (
-        <Box flexDirection="column">
-          {band}
-          {hintRows(cfg, budget).map((row, i) => (
-            <Text key={`hint-${i}`} dimColor wrap="truncate-end">{row}</Text>
-          ))}
-          <Button key="hint-cancel" label="Cancel" onPress={closeHint} />
-        </Box>
-      )
     }
 
     const table = $.ui.resolve(e)
@@ -925,7 +991,8 @@ export const register: Register = (on, options) => {
         <Box flexGrow={1} height={1} backgroundColor={TRACK} />
       </Box>
     )
-    const row = (
+    const legendSprites = await Promise.all(shownLegends.map(r => loadSprite($, r.id)))
+    return (
       <Box flexDirection="row" alignItems="center" gap={2} width="100%">
         {sprite && 'Svg' in table ? (
           <table.Svg
@@ -938,6 +1005,8 @@ export const register: Register = (on, options) => {
               aura: p.kind === 'mon' ? p.aura : 0,
               types: p.kind === 'mon' ? p.types : [],
               owner: p.kind === 'mon' ? { rarity: p.rarity, extras: p.extras } : undefined,
+              shiny: isShiny,
+              scene: p.kind === 'mon' && p.level >= SCENE_LEVEL ? dayPart(new Date(await $.clock.now()).getHours()) : null,
             })}
             alt={title}
             width={SPRITE_PX}
@@ -946,8 +1015,8 @@ export const register: Register = (on, options) => {
         ) : null}
         <Box flexDirection="column" flexGrow={1}>
           <Box flexDirection="row" alignItems="center" gap={1}>
-            <Button key="tab-actions" label="Actions" plain dimColor={!isActions} onPress={showActions} />
-            <Button key="tab-levels" label="Levels" plain dimColor={isActions} onPress={showLevels} />
+            <Button key="tab-actions" label="Actions" plain dimColor={!isActions || isPanel} onPress={showActions} />
+            <Button key="tab-levels" label="Levels" plain dimColor={isActions || isPanel} onPress={showLevels} />
             <Text bold>{title}</Text>
             {p.kind === 'mon' ? (
               <Box key="rarity" backgroundColor={RARITY_COLOR[p.rarity]}>
@@ -955,11 +1024,50 @@ export const register: Register = (on, options) => {
               </Box>
             ) : null}
             {isActions ? <Text key="ctx" color={barColor}>{ctxPercent}</Text> : null}
-            <Button key="hint" label="!hint" plain dimColor onPress={openHint} />
-            <Button key="dex" label="dex" plain dimColor onPress={openDex} />
+            <Button key="hint" label="!hint" plain dimColor={!hintOpen} onPress={toggleHint} />
+            <Button key="dex" label="dex" plain dimColor={!dexOpen} onPress={toggleDex} />
             {isActions ? null : <Text dimColor>{milestone}</Text>}
           </Box>
-          {isActions ? (
+          {isPanel ? (
+            [
+              ...shownText.map((line, i) => (
+                <Text key={`${panelKey}-${slice.from + i}`} dimColor={!dexOpen || slice.from + i > 0} bold={dexOpen && slice.from + i === 0}>{line}</Text>
+              )),
+              ...shownLegends.map((r, i) => {
+                const b64 = legendSprites[i]
+                return (
+                  <Box key={`legend-${r.id}`} flexDirection="row" alignItems="center" gap={2} width="100%">
+                    {b64 && 'Svg' in table ? (
+                      <table.Svg
+                        source={spriteSvg({ base64: b64, bounds: allBounds[String(r.id)], size: 48, animate: false, silhouette: !r.earned })}
+                        alt={r.earned ? r.name : 'Unknown legendary'}
+                        width={48}
+                        height={48}
+                      />
+                    ) : null}
+                    <Box flexDirection="column" flexGrow={1}>
+                      <Box flexDirection="row" gap={1}>
+                        <Text bold>{dexTitle(r)}</Text>
+                        <Text dimColor>{dexDetail(r)}</Text>
+                      </Box>
+                      <Text>{r.goal}</Text>
+                      {barRow(r.progress ? r.progress.n / r.progress.goal : 0, r.earned ? GREEN : AMBER)}
+                    </Box>
+                  </Box>
+                )
+              }),
+              <Box key="pager" flexDirection="row" gap={1}>
+                {slice.pages > 1
+                  ? [
+                      <Button key="page-up" label="▲" plain dimColor={slice.page === 0} onPress={turnPage(-1)} />,
+                      <Text key="page" dimColor>{`${slice.page + 1}/${slice.pages}`}</Text>,
+                      <Button key="page-down" label="▼" plain dimColor={slice.page === slice.pages - 1} onPress={turnPage(1)} />,
+                    ]
+                  : null}
+                <Button key={`${panelKey}-cancel`} label="Cancel" plain onPress={closePanel} />
+              </Box>,
+            ]
+          ) : isActions ? (
             actions.map((line, i) => (
               <Text key={`act-${i}`} dimColor={i > 0}>{line}</Text>
             ))
@@ -977,57 +1085,6 @@ export const register: Register = (on, options) => {
           {COMPACT_HINT}
         </Text>
         <Button key="hide" label="×" plain dimColor role="dismiss" onPress={hide} />
-      </Box>
-    )
-    if (dexData) {
-      const sprites = await Promise.all(dexData.rows.map(r => loadSprite($, r.id)))
-      const boundsAll = await loadBounds($)
-      return (
-        <Box flexDirection="column" width="100%" gap={1}>
-          {row}
-          <Text bold>{dexRows(dexData, 2)[0]}</Text>
-          <Text dimColor>{dexRows(dexData, 2)[1]}</Text>
-          {dexData.rows.map((r, i) => {
-            const b64 = sprites[i]
-            const state = r.earned ? 'earned' : r.locked ? 'locked' : `${r.progress?.n ?? 0}/${r.progress?.goal ?? 0}`
-            return (
-              <Box flexDirection="row" alignItems="center" gap={2} width="100%">
-                {b64 && 'Svg' in table ? (
-                  <table.Svg
-                    source={spriteSvg({ base64: b64, bounds: boundsAll[String(r.id)], size: 48, animate: false, silhouette: !r.earned })}
-                    alt={r.earned ? r.name : 'Unknown legendary'}
-                    width={48}
-                    height={48}
-                  />
-                ) : null}
-                <Box flexDirection="column" flexGrow={1}>
-                  <Text bold>{`${r.earned ? '★ ' : ''}${r.name}`}</Text>
-                  <Text dimColor>{r.lore}</Text>
-                  <Text>{r.goal}</Text>
-                  {r.progress ? barRow(r.progress.n / r.progress.goal, r.earned ? GREEN : AMBER) : null}
-                  <Text dimColor>{state}</Text>
-                </Box>
-              </Box>
-            )
-          })}
-          <Box flexDirection="row">
-            <Button key="dex-cancel" label="Cancel" onPress={closeDex} />
-          </Box>
-        </Box>
-      )
-    }
-    if (!hintOpen) return row
-    return (
-      <Box flexDirection="column" width="100%" gap={1}>
-        {row}
-        <Box flexDirection="column" width="100%">
-          {hintRows(cfg, 99).map((line, i) => (
-            <Text key={`hint-${i}`} dimColor>{line}</Text>
-          ))}
-        </Box>
-        <Box flexDirection="row">
-          <Button key="hint-cancel" label="Cancel" onPress={closeHint} />
-        </Box>
       </Box>
     )
   })

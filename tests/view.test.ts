@@ -24,6 +24,11 @@ import {
   HINT_COMMANDS,
   hintRows,
   hintRules,
+  pageSlice,
+  SCENE_OF,
+  dayPart,
+  recolourPng,
+  wrappedRows,
   milestoneLine,
   pendingLine,
   spriteSvg,
@@ -31,7 +36,7 @@ import {
   titleOf,
   xpLine,
 } from '../hooks/view'
-import { DEX } from './fixtures'
+import { DEX, PALETTE_PNG, PALETTE_PNG_SHINY } from './fixtures'
 
 describe('context line', () => {
   test('token formatter: uppercase K/M, one decimal, no trailing .0', async () => {
@@ -364,6 +369,76 @@ describe('legendary star and dex text', () => {
     expect(dexRows(v, 1)).toHaveLength(2)
     expect(dexRows(v, 0)).toHaveLength(2)
     expect(dexRows(v, 2)[1]).toMatch(/^Starters/)
+  })
+
+  test('recolourPng swaps the palette and mends the checksum; a palette that does not fit changes nothing', async () => {
+    expect(recolourPng(PALETTE_PNG, 'aabbccddeeff')).toBe(PALETTE_PNG_SHINY)
+    expect(recolourPng(PALETTE_PNG, 'aabbcc')).toBe(PALETTE_PNG)
+    expect(recolourPng(PALETTE_PNG, 'zzbbccddeeff')).toBe(PALETTE_PNG)
+    const noPalette = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg=='
+    expect(recolourPng(noPalette, 'aabbccddeeff')).toBe(noPalette)
+  })
+
+  test('a shiny gets five stars, still ones when nothing moves; others get none', async () => {
+    const svg = (shiny: boolean, animate: boolean) => spriteSvg({ base64: 'AAAA', bounds: [28, 30, 35, 33], size: 80, animate, shiny })
+    expect((svg(true, true).match(/class="shiny"/g) ?? []).length).toBe(5)
+    expect(svg(true, true)).toMatch(/prefers-reduced-motion: reduce\)\{\.shiny/)
+    expect(svg(true, false)).not.toMatch(/shiny/)
+    expect(svg(true, false).length).toBeGreaterThan(svg(false, false).length)
+    expect(svg(false, true)).not.toMatch(/shiny/)
+  })
+
+  test('every type has a scene; it sits behind the sprite, keeps its size and fits the limit with every layer on', async () => {
+    const all = ['normal', 'fire', 'water', 'grass', 'electric', 'ice', 'fighting', 'poison', 'ground', 'flying', 'psychic', 'bug', 'rock', 'ghost', 'dragon', 'steel', 'fairy']
+    const base = { base64: 'A'.repeat(2200), bounds: [28, 30, 35, 33] as const, size: 80, animate: true }
+    const plain = spriteSvg({ ...base, types: ['water'] })
+    const head = (s: string) => s.slice(0, s.indexOf('<style>'))
+    for (const type of all) {
+      expect(SCENE_OF[type]).toBeDefined()
+      for (const scene of ['day', 'dusk', 'night'] as const) {
+        const svg = spriteSvg({ ...base, types: [type], aura: 4, shiny: true, scene, owner: { rarity: 'rare', extras: { shooting: 7, twinkle: 7 } } })
+        expect(head(svg)).toBe(head(plain))
+        expect(svg.indexOf('url(#scene)')).toBeGreaterThan(0)
+        expect(svg.indexOf('url(#scene)')).toBeLessThan(svg.indexOf('<image'))
+        expect(svg.length).toBeLessThan(131_072)
+      }
+    }
+    expect(plain).not.toMatch(/#scene/)
+    const at = (type: string, scene: 'day' | 'night') => spriteSvg({ ...base, types: [type], scene })
+    expect(at('water', 'day')).not.toBe(at('water', 'night'))
+    expect(at('rock', 'day')).toBe(at('rock', 'night'))
+  })
+
+  test('the part of the day by local hour', async () => {
+    const parts = Array.from({ length: 24 }, (_, h) => dayPart(h)[0]).join('')
+    expect(parts).toBe('nnnnn' + 'dd' + 'dddddddddd' + 'ddd' + 'nnnn')
+    expect([4, 5, 6, 7, 16, 17, 19, 20].map(dayPart)).toEqual(['night', 'dusk', 'dusk', 'day', 'day', 'dusk', 'dusk', 'night'])
+  })
+
+  test('the hatch toast names a shiny', async () => {
+    expect(eventToast({ kind: 'hatch', speciesId: 25, rarity: 'common', shiny: true }, DEX)).toBe('✨ Shiny! The egg hatched: Pikachu (Common)!')
+  })
+
+  test('pages never pass the budget, cover every item once, and clamp the page asked for', async () => {
+    const heights = [1, 1, 3, 3, 3, 3, 3]
+    for (let budget = 1; budget < 20; budget++) {
+      const { pages } = pageSlice(heights, budget, 0)
+      let next = 0
+      for (let p = 0; p < pages; p++) {
+        const { from, to } = pageSlice(heights, budget, p)
+        expect(from).toBe(next)
+        expect(to).toBeGreaterThan(from)
+        const rows = heights.slice(from, to).reduce((a, b) => a + b, 0)
+        expect(rows <= budget || to - from === 1).toBe(true)
+        next = to
+      }
+      expect(next).toBe(heights.length)
+    }
+    expect(pageSlice(heights, 8, 99).page).toBe(pageSlice(heights, 8, 0).pages - 1)
+    expect(pageSlice(heights, 8, -1).page).toBe(0)
+    expect(pageSlice([], 8, 0)).toEqual({ from: 0, to: 0, page: 0, pages: 1 })
+    expect(wrappedRows('', 10)).toBe(1)
+    expect(wrappedRows('x'.repeat(21), 10)).toBe(3)
   })
 
   test('the silhouette is a black fill of the same cropped sprite and stays small', async () => {
